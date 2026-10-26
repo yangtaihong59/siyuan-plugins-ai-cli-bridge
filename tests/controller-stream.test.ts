@@ -31,14 +31,16 @@ let directory: string;
 let host: Host;
 let controller: ChatController;
 let running: Promise<unknown>[];
+let storage: Map<string, any>;
 
 beforeEach(async () => {
   runtime.clients = [];
   running = [];
+  storage = new Map();
   directory = await mkdtemp(join(tmpdir(), 'siyuan-stream-controller-'));
   host = {
-    loadData: vi.fn(async (_name: string): Promise<any> => undefined),
-    saveData: vi.fn(async (_name: string, _data: unknown) => {}),
+    loadData: vi.fn(async (name: string): Promise<any> => structuredClone(storage.get(name))),
+    saveData: vi.fn(async (name: string, data: unknown) => { storage.set(name, structuredClone(data)); }),
     getCurrentNote: vi.fn(async () => ({ id: 'note-1', title: '文档' })),
     getSelection: vi.fn(async () => ({ id: 'selection-1', title: '选区' })),
     appendToNote: vi.fn(async () => true), notify: vi.fn(),
@@ -86,6 +88,7 @@ const end = (index: number, eventType = 'assistant/message', seq = 12, attemptId
 const message = (text: string, extra: Record<string, unknown> = {}) => ({
   turn: 2, step: 0, message: { id: 'durable-answer-1', role: 'assistant', content: [{ type: 'text', text }] }, ...extra,
 });
+const savedMessages = () => storage.get(`sessions/${encodeURIComponent(controller.activeChat.id)}.json`).messages;
 
 describe('ChatController native streaming', () => {
   it('publishes live reasoning and token bursts before completion without writing storage for every delta', async () => {
@@ -112,9 +115,10 @@ describe('ChatController native streaming', () => {
     turn.settle();
     await turn.sending;
     expect(controller.activeChat.messages.at(-1)).toMatchObject({ text: '最终完整回答', reasoning: '已核实来源', seq: 12, streaming: false });
-    expect(vi.mocked(host.saveData).mock.calls.length).toBeLessThanOrEqual(2);
-    const saved = vi.mocked(host.saveData).mock.calls.at(-1)![1] as any;
-    expect(saved.chats[0].messages.at(-1)).toMatchObject({ text: '最终完整回答', streaming: false });
+    const writes = vi.mocked(host.saveData).mock.calls;
+    expect(writes.filter(([name]) => name.startsWith('sessions/'))).toHaveLength(1);
+    expect(writes.filter(([name]) => name === 'state.json').length).toBeLessThanOrEqual(2);
+    expect(savedMessages().at(-1)).toMatchObject({ text: '最终完整回答', streaming: false });
     unsubscribe();
   });
 
@@ -163,9 +167,7 @@ describe('ChatController native streaming', () => {
     turn.settle(); await turn.sending;
     expect(controller.activeChat.messages.slice(1).map(item => item.phase)).toEqual(['progress', 'progress', 'final']);
     expect(controller.activeChat.messages.slice(1).map(item => item.text)).toEqual(['收到，先备份。', '检查完成，开始整理。', '已经全部完成。']);
-    const saved = structuredClone(vi.mocked(host.saveData).mock.calls.at(-1)![1]) as any;
-    expect(saved.chats[0].messages.slice(1).map((item: any) => item.phase)).toEqual(['progress', 'progress', 'final']);
-    vi.mocked(host.loadData).mockResolvedValueOnce(saved);
+    expect(savedMessages().slice(1).map((item: any) => item.phase)).toEqual(['progress', 'progress', 'final']);
     await controller.initialize();
     expect(controller.activeChat.messages.slice(1).map(item => item.phase)).toEqual(['progress', 'progress', 'final']);
   });
@@ -204,8 +206,7 @@ describe('ChatController native streaming', () => {
     turn.fail(new Error('等待子任务失败'));
     await failed;
     expect(controller.activeChat.messages.at(-1)?.phase).toBe('progress');
-    const saved = vi.mocked(host.saveData).mock.calls.at(-1)![1] as any;
-    expect(saved.chats[0].messages.at(-1).phase).toBe('progress');
+    expect(savedMessages().at(-1).phase).toBe('progress');
   });
 
   it('does not promote an earlier completed-turn candidate after the user stops the remaining task', async () => {

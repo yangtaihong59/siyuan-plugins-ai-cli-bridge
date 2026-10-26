@@ -2,7 +2,7 @@
   "name": "siyuan-plugins-ai-cli-bridge",
   "author": "Taihong Yang",
   "url": "https://github.com/yangtaihong59/siyuan-plugins-ai-cli-bridge",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "minAppVersion": "3.1.0",
   "backends": [
     "all"
@@ -16,8 +16,8 @@
     "zh_CN": "SiYuan DeepSeek Harness"
   },
   "description": {
-    "default": "Chat with a local DeepSeek Harness agent in SiYuan, with streaming, note references and an optional Web panel.",
-    "zh_CN": "在思源侧栏使用本机 DeepSeek Harness：流式对话、模型选择与笔记引用，保留原有 Web 网页面板。"
+    "default": "Local DeepSeek Harness in SiYuan: workspaces, file and image attachments, session archives, streaming and note references.",
+    "zh_CN": "在思源侧栏使用本机 DeepSeek Harness：多工作区、文件与图片附件、会话归档、流式对话及笔记引用，保留 Web 面板。"
   },
   "readme": {
     "default": "README.md",

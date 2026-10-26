@@ -32,13 +32,16 @@ vi.mock('../src/harness', () => ({
 let directory: string;
 let host: Host;
 let controller: ChatController;
+let storage: Map<string, any>;
 
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), 'siyuan-harness-controller-'));
   runtime.clients = [];
   runtime.failStart = false;
+  storage = new Map();
   host = {
-    loadData: vi.fn(async (_name: string): Promise<any> => undefined), saveData: vi.fn(async (_name: string, _data: unknown) => {}),
+    loadData: vi.fn(async (name: string): Promise<any> => structuredClone(storage.get(name))),
+    saveData: vi.fn(async (name: string, data: unknown) => { storage.set(name, structuredClone(data)); }),
     getCurrentNote: vi.fn(async () => ({ id: 'note-1', title: '当前文档', text: '已读取的文档' })),
     getSelection: vi.fn(async () => ({ id: 'selection-1', title: '选区', text: '选中的正文' })),
     appendToNote: vi.fn(async () => true), notify: vi.fn(),
@@ -54,6 +57,7 @@ afterEach(async () => {
 });
 
 function lastClient() { return runtime.clients.at(-1)!; }
+function sessionPath(id = controller.activeChat.id) { return `sessions/${encodeURIComponent(id)}.json`; }
 
 async function holdTurn() {
   await controller.connect();
@@ -95,8 +99,6 @@ describe('ChatController lifecycle', () => {
       }
       await controller.setDisplayDetail('balanced');
     } finally { settle(); await sending; }
-    const saved = structuredClone(vi.mocked(host.saveData).mock.calls.at(-1)![1]) as any;
-    vi.mocked(host.loadData).mockResolvedValueOnce(saved);
     await controller.initialize();
     expect(controller.state.settings.displayDetail).toBe('balanced');
     expect(controller.activeChat.runtimeKey).toBe(key);
@@ -161,11 +163,15 @@ describe('ChatController lifecycle', () => {
     expect(controller.state).toMatchObject({ busy: false, connected: true, error: '', status: '本轮完成' });
   });
 
-  it('rejects a concurrent send and changes to the running conversation', async () => {
+  it('rejects a concurrent send and runtime changes while allowing browsing without changing the running conversation', async () => {
     const { client, sending, settle } = await holdTurn();
     await expect(controller.send('不应再次发送')).rejects.toThrow('请等本轮结束');
     await expect(controller.newChat()).rejects.toThrow('请等本轮结束');
-    await expect(controller.selectChat(controller.activeChat.id)).rejects.toThrow('请等本轮结束');
+    const runChatId = controller.state.runChatId;
+    await controller.selectChat(controller.activeChat.id);
+    expect(controller.state.runChatId).toBe(runChatId);
+    expect(controller.state.busy).toBe(true);
+    expect(client.close).not.toHaveBeenCalled();
     await expect(controller.saveSettings(controller.state.settings)).rejects.toThrow('请等本轮结束');
     expect(client.prompt).toHaveBeenCalledTimes(1);
     settle();
@@ -265,7 +271,14 @@ describe('ChatController lifecycle', () => {
     const client = lastClient();
     let enter!: () => void, finish!: () => void;
     const entered = new Promise<void>(resolve => { enter = resolve; });
-    vi.mocked(host.saveData).mockImplementationOnce(() => new Promise<void>(resolve => { finish = resolve; enter(); }));
+    let held = false;
+    vi.mocked(host.saveData).mockImplementation(async (name, data) => {
+      if (!held && name === sessionPath() && (data as any).messages.some((message: any) => message.text === '保存时取消的任务')) {
+        held = true;
+        await new Promise<void>(resolve => { finish = resolve; enter(); });
+      }
+      storage.set(name, structuredClone(data));
+    });
     const sending = controller.send('保存时取消的任务');
     await entered;
     await controller.stop();
@@ -288,15 +301,21 @@ describe('ChatController lifecycle', () => {
     await controller.addCurrentNote();
     await controller.connect();
     const client = lastClient();
-    vi.mocked(host.saveData).mockRejectedValueOnce(new Error('保存发送快照失败'));
+    let failed = false;
+    vi.mocked(host.saveData).mockImplementation(async (name, data) => {
+      if (!failed && name === sessionPath() && (data as any).messages.some((message: any) => message.text === '保存失败的请求')) {
+        failed = true; throw new Error('保存发送快照失败');
+      }
+      storage.set(name, structuredClone(data));
+    });
     await expect(controller.send('保存失败的请求')).rejects.toMatchObject({ message: '保存发送快照失败', dispatched: false });
     expect(client.prompt).not.toHaveBeenCalled();
     expect(controller.activeChat.messages).toEqual([]);
     expect(controller.activeChat.references).toEqual([{ id: 'note-1', title: '当前文档', text: '已读取的文档' }]);
     expect(controller.activeChat.title).toBe('新对话');
     expect(controller.activeChat.started).toBeUndefined();
-    const saved = vi.mocked(host.saveData).mock.calls.at(-1)![1] as any;
-    expect(saved.chats[0].messages).toEqual([]);
+    const saved = storage.get('state.json');
+    expect(storage.get(sessionPath()).messages).toEqual([]);
     expect(saved.chats[0].references).toHaveLength(1);
     expect(await controller.send('保存失败的请求')).toBe(true);
     expect(controller.activeChat.messages).toHaveLength(1);
@@ -308,7 +327,12 @@ describe('ChatController lifecycle', () => {
     await controller.addCurrentNote();
     await controller.connect();
     const client = lastClient();
-    vi.mocked(host.saveData).mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('保存完成记录失败'));
+    let dispatched = false, failed = false;
+    client.prompt.mockImplementationOnce(async () => { dispatched = true; return { messageId: 'm1' }; });
+    vi.mocked(host.saveData).mockImplementation(async (name, data) => {
+      if (dispatched && !failed && name === 'state.json') { failed = true; throw new Error('保存完成记录失败'); }
+      storage.set(name, structuredClone(data));
+    });
     await expect(controller.send('已经发出的请求')).rejects.toMatchObject({ message: '保存完成记录失败', dispatched: true });
     expect(client.prompt).toHaveBeenCalledTimes(1);
     expect(controller.activeChat.references).toEqual([]);
@@ -370,7 +394,7 @@ describe('ChatController lifecycle', () => {
     delete (oldKey as any).displayDetail;
     const chat = { ...controller.activeChat, started: true, runtimeKey: JSON.stringify(oldKey),
       messages: [{ id: 'old', role: 'user', text: '旧历史', time: 1 }] };
-    vi.mocked(host.loadData).mockResolvedValue({ settings: { ...controller.state.settings, model: 'deepseek-v4-pro' }, chats: [chat], activeChatId: chat.id });
+    storage.set('state.json', { version: 1, settings: { ...controller.state.settings, model: 'deepseek-v4-pro' }, chats: [chat], activeChatId: chat.id });
     await controller.initialize();
     await controller.send('升级后继续');
     expect(lastClient().resume).toHaveBeenCalledWith(chat.sessionId);
@@ -471,9 +495,9 @@ describe('Controller credentials and references', () => {
     client.log(`Authorization Bearer ${token}`);
     expect(controller.state.logs.join('\n')).not.toContain(token);
     await controller.send('普通消息');
-    for (const [, data] of vi.mocked(host.saveData).mock.calls) {
+    for (const [name, data] of vi.mocked(host.saveData).mock.calls) {
       expect(JSON.stringify(data)).not.toContain(token);
-      expect((data as any).settings).not.toHaveProperty('mcpToken');
+      if (name === 'state.json') expect((data as any).settings).not.toHaveProperty('mcpToken');
     }
     expect(runtimeKey(controller.state.settings)).not.toContain(token);
     await controller.disconnect();
@@ -481,9 +505,9 @@ describe('Controller credentials and references', () => {
   });
 
   it('restores saved history without accepting a previously persisted credential', async () => {
-    const saved = vi.mocked(host.saveData).mock.calls.at(-1)![1] as any;
+    const saved = structuredClone(storage.get('state.json'));
     saved.settings.mcpToken = 'should-not-be-restored';
-    vi.mocked(host.loadData).mockResolvedValueOnce(saved);
+    storage.set('state.json', saved);
     await controller.initialize();
     expect(controller.state.settings.mcpToken).toBe('');
     expect(controller.activeChat.id).toBe(saved.activeChatId);

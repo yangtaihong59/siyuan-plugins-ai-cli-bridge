@@ -23,7 +23,7 @@ const renderedReferences: { reference: NoteReference; messageId?: string; remova
 beforeAll(async () => {
   const require = createRequire(import.meta.url);
   const components: Record<string, any> = {};
-  for (const name of ['Icon', 'Inline', 'Message', 'Activity', 'Settings', 'ReferencePreview', 'Chat']) {
+  for (const name of ['Icon', 'Inline', 'Message', 'Activity', 'Settings', 'ReferencePreview', 'WorkspacePanel', 'Chat']) {
     const filename = new URL(`../src/ui/${name}.svelte`, import.meta.url);
     const source = await preprocess(readFileSync(filename, 'utf8'), {
       script: ({ content }) => ({ code: transpileModule(content, {
@@ -76,6 +76,7 @@ function renderChat(messages: Message[], busy: boolean, detail: DisplayDetail, p
   const state: State = {
     settings: { ...defaultSettings(), displayDetail: detail },
     chats: [{ id: 'chat', title: '任务', sessionId: 'session', messages, references: pendingReferences, updatedAt: 0 }],
+    workspaces: [], activeWorkspaceId: '', runChatId: busy ? 'chat' : '', workspaceFiles: [], filesPath: '', filesLoading: false,
     activeChatId: 'chat', busy, connected: true, status: '执行中', error: '', logs: [],
     models: [], modelsLoading: false, modelsError: '',
   };

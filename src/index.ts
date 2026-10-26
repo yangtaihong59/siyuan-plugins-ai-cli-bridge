@@ -68,12 +68,18 @@ export default class DeepSeekHarnessPlugin extends Plugin {
         getWorkspaceDirectory: () => (window as any).siyuan?.config?.system?.workspaceDir || '',
         getReference: id => this.getReference(id),
         getNotebookReference: id => this.getNotebookReference(id),
+        openLocalFile: async path => {
+          const error = await require('electron').shell.openPath(path);
+          if (error) throw new Error(error);
+        },
         chooseWorkingDirectory: async () => {
           const os = require('node:os') as typeof import('node:os');
-          const current = this.controller?.state.settings.cwd || os.homedir();
+          const state = this.controller?.state;
+          const current = state?.workspaces.find(item => item.id === state.activeWorkspaceId)?.path
+            || state?.chats.find(item => item.id === state.activeChatId)?.execution?.cwd || state?.settings.cwd || os.homedir();
           const result = await require('electron').ipcRenderer.invoke('siyuan-get', {
-            cmd: 'showOpenDialog', title: '选择 Agent 工作目录',
-            defaultPath: current.replace(/^~(?=$|[/\\])/, os.homedir()), properties: ['openDirectory'],
+            cmd: 'showOpenDialog', title: '选择工作区文件夹', singleton: true,
+            defaultPath: current.replace(/^~(?=$|[/\\])/, os.homedir()), properties: ['openDirectory', 'createDirectory'],
           });
           return !result.canceled && typeof result.filePaths?.[0] === 'string' ? result.filePaths[0] : undefined;
         },

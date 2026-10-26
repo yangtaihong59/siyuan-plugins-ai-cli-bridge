@@ -2,6 +2,7 @@
     import { afterUpdate, onDestroy } from "svelte";
     import Message from "./Message.svelte";
     import Settings from "./Settings.svelte";
+    import WorkspacePanel from "./WorkspacePanel.svelte";
     import Activity from "./Activity.svelte";
     import { groupAssistantActivity, activityPresentation } from "./activity";
     import type { DisplayDetail } from "../types";
@@ -28,14 +29,15 @@
     let historyOpen = false;
     let attachOpen = false;
     let modelOpen = false;
-    let deleteConfirm = "";
+    let draftChatId = "";
+    let attachmentInput: HTMLInputElement;
     let settings: any = {};
     let settingsSource = "";
     let settingsFieldsSource = "";
     let displaySaving = false;
     let messagesElement: HTMLDivElement;
     let inputElement: HTMLTextAreaElement;
-    let historyElement: HTMLDetailsElement;
+    let historyElement: HTMLDivElement;
     let attachElement: HTMLDetailsElement;
     let modelElement: HTMLDivElement;
     let followTail = true;
@@ -52,13 +54,23 @@
         settingsFieldsSource = fieldsSource;
     }
     $: chat = state?.chats?.find((item: any) => item.id === state.activeChatId);
+    $: workspace = state?.workspaces?.find((item: any) => item.id === state.activeWorkspaceId);
+    $: files = chat?.files ?? [];
+    $: if (chat && draftChatId !== chat.id) {
+        draftChatId = chat.id; draft = chat.draft || ""; followTail = true; localError = "";
+    }
+    $: if (!chat && draftChatId) { draftChatId = ""; draft = ""; }
     $: messages = chat?.messages ?? [];
     $: references = chat?.references ?? [];
     $: error = localError || state?.error || "";
     $: busy = Boolean(state?.busy);
     $: connected = Boolean(state?.connected);
     $: displayDetail = (state?.settings?.displayDetail || "full") as DisplayDetail;
-    $: activityByMessage = groupAssistantActivity(messages, busy);
+    $: currentBusy = busy && (!state?.runChatId || state.runChatId === chat?.id);
+    $: importing = Boolean(state?.importingChatId);
+    $: currentImporting = Boolean(state?.importingChatId && state.importingChatId === chat?.id);
+    $: readOnly = !chat || Boolean(chat.archivedAt || chat.deletedAt);
+    $: activityByMessage = groupAssistantActivity(messages, currentBusy);
     $: compactStatusVisible = displayDetail === "compact" && activityByMessage.get(messages.at(-1)?.id)?.hasProcess;
     $: hasSettingsChanges = JSON.stringify(settings) !== JSON.stringify(state?.settings ?? {});
     $: models = state?.models ?? [];
@@ -66,7 +78,6 @@
     $: modelName = currentModel?.name || state?.settings?.model || "选择模型";
     $: nativeReferenceHover = typeof window !== "undefined" && Boolean((window as any).siyuan?.config);
     $: hasStreamingMessage = messages.some((message: any) => message.streaming);
-    $: if (!historyOpen) deleteConfirm = "";
     $: if (tab !== "chat") headerActionsNear = false;
 
     afterUpdate(() => {
@@ -76,10 +87,10 @@
     onDestroy(() => clearTimeout(noticeTimer));
 
     function closeOutside(event: MouseEvent) {
-        const target = event.target as Node;
-        if (historyElement && !historyElement.contains(target)) historyOpen = false;
-        if (attachElement && !attachElement.contains(target)) attachOpen = false;
-        if (modelElement && !modelElement.contains(target)) modelOpen = false;
+        const path = event.composedPath();
+        if (historyElement && !path.includes(historyElement)) historyOpen = false;
+        if (attachElement && !path.includes(attachElement)) attachOpen = false;
+        if (modelElement && !path.includes(modelElement)) modelOpen = false;
     }
 
     function resizeInput() {
@@ -111,10 +122,11 @@
 
     async function send() {
         const text = draft.trim();
-        if (!text || busy || pending || sending) return;
+        if ((!text && !files.length) || busy || importing || pending || sending || readOnly) return;
         const chatId = state?.activeChatId;
         sending = true;
         draft = "";
+        void controller.setDraft(chatId, "");
         attachOpen = false;
         modelOpen = false;
         followTail = true;
@@ -124,7 +136,10 @@
                 try { restore = await controller.send(text) === false; }
                 catch (cause) { restore = (cause as { dispatched?: boolean })?.dispatched === false; throw cause; }
             });
-            if (restore && state?.activeChatId === chatId && !draft) draft = text;
+            if (restore) {
+                const origin = state?.chats?.find((item: any) => item.id === chatId);
+                if (origin && !origin.draft) { await controller.setDraft(chatId, text); if (state?.activeChatId === chatId && !draft) draft = text; }
+            }
         } finally { sending = false; }
     }
 
@@ -164,21 +179,35 @@
         if (messagesElement) followTail = messagesElement.scrollHeight - messagesElement.scrollTop - messagesElement.clientHeight < 72;
     }
 
-    async function selectChat(event: Event) {
-        const id = (event.currentTarget as HTMLSelectElement).value;
-        if (!id) return;
-        followTail = true;
-        deleteConfirm = "";
-        const selected = await run("select", () => controller.selectChat(id));
-        if (selected) historyOpen = false;
+    function updateDraft() {
+        resizeInput();
+        if (chat?.id) void controller.setDraft(chat.id, draft);
     }
 
-    async function deleteChat() {
-        const id = chat?.id;
-        if (!id) return;
-        if (deleteConfirm !== id) { deleteConfirm = id; return; }
-        const deleted = await run("delete", () => controller.deleteChat(id));
-        if (deleted) { deleteConfirm = ""; historyOpen = false; }
+    async function addFiles(event: Event) {
+        const target = event.currentTarget as HTMLInputElement;
+        const selected = Array.from(target.files || []); target.value = "";
+        attachOpen = false;
+        if (selected.length) await run("files", () => controller.addFiles(selected), "已添加文件附件");
+    }
+
+    function fileDragOver(event: DragEvent) {
+        if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+        event.preventDefault(); event.stopPropagation();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = busy || importing || !!pending || readOnly ? "none" : "copy";
+        dropActive = !busy && !importing && !pending && !readOnly;
+    }
+
+    async function fileDrop(event: DragEvent) {
+        if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+        event.preventDefault(); event.stopImmediatePropagation(); dropActive = false;
+        const selected = Array.from(event.dataTransfer?.files || []);
+        if (busy || importing || pending || readOnly) { flash("请在当前任务结束后添加文件"); return; }
+        if (selected.length) await run("files", () => controller.addFiles(selected), "已添加文件附件");
+    }
+
+    function fileSize(value: number) {
+        return value < 1024 ? `${value} B` : value < 1024 * 1024 ? `${(value / 1024).toFixed(1)} KB` : `${(value / 1024 / 1024).toFixed(1)} MB`;
     }
 
     async function addReference(selection = false) {
@@ -238,25 +267,14 @@
 
 <svelte:window on:click={closeOutside} on:keydown={event => { if (event.key === "Escape") { historyOpen = false; attachOpen = false; modelOpen = false; } }} />
 
-<div class="dsh-app" role="region" aria-label="DeepSeek Harness 侧栏" on:pointermove={updateHeaderActions} on:pointerleave={() => headerActionsNear = false} on:pointercancel={() => headerActionsNear = false} use:referenceDropZone={{ enabled: !busy && !pending, active: value => dropActive = value, drop: dropReferences }}>
+<div class="dsh-app" role="region" aria-label="DeepSeek Harness 侧栏" on:pointermove={updateHeaderActions} on:pointerleave={() => headerActionsNear = false} on:pointercancel={() => headerActionsNear = false} on:dragover|capture={fileDragOver} on:drop|capture={fileDrop} on:dragleave={() => dropActive = false} use:referenceDropZone={{ enabled: !busy && !importing && !pending && !readOnly, active: value => dropActive = value, drop: dropReferences }}>
     <header class="app-header">
         {#if tab === "chat"}
-            <details class="history-menu" bind:open={historyOpen} bind:this={historyElement}>
-                <summary class="conversation-title" title="切换对话"><span class="status-dot" class:online={connected} class:working={busy} title={busy ? "正在生成" : connected ? "Harness 已连接" : "发送时自动连接 Harness"}></span><span>{chat?.title || "新对话"}</span><Icon name="chevron" size={14} /></summary>
-                <div class="history-popover">
-                    <div class="popover-label">对话记录</div>
-                    <label class="sr-only" for="dsh-chat-select">聊天记录</label>
-                    <select id="dsh-chat-select" value={state?.activeChatId ?? ""} size={Math.min(6, Math.max(2, state?.chats?.length || 1))} on:change={selectChat} disabled={busy || !!pending}>
-                        {#if !state?.chats?.length}<option value="">新对话</option>{/if}
-                        {#each state?.chats ?? [] as item (item.id)}<option value={item.id}>{item.title || "新对话"}</option>{/each}
-                    </select>
-                    <div class="history-footer">
-                        {#if deleteConfirm === chat?.id}<span>删除这个对话？</span><button class="cancel-delete" on:click={() => deleteConfirm = ""}>取消</button>{/if}
-                        <button class="delete-chat" disabled={busy || !!pending || !chat} on:click={deleteChat}><Icon name="trash" size={14} />{deleteConfirm === chat?.id ? "确认删除" : "删除当前对话"}</button>
-                    </div>
-                </div>
-            </details>
-            <div class="header-actions" class:actions-near={headerActionsNear} bind:this={headerActionsElement}><button class="icon-button" title="新对话" aria-label="新建聊天" disabled={busy || !!pending} on:click={() => { historyOpen = false; followTail = true; void run("new", () => controller.newChat()); }}><Icon name="new" /></button><button class="icon-button" title="设置" aria-label="打开设置" on:click={() => { historyOpen = false; modelOpen = false; tab = "settings"; }}><Icon name="settings" size={20} /></button></div>
+            <div class="workspace-menu" bind:this={historyElement}>
+                <button class="conversation-title" title="工作区与会话" aria-label="打开工作区与会话" aria-expanded={historyOpen} on:click={() => { historyOpen = !historyOpen; modelOpen = false; attachOpen = false; }}><span class="status-dot" class:online={connected} class:working={currentBusy} title={currentBusy ? "正在执行" : connected ? "Harness 已连接" : "发送时自动连接 Harness"}></span><span>{workspace?.title || "未分组"}</span><Icon name="chevron" size={14} /></button>
+                {#if historyOpen}<div class="workspace-popover"><WorkspacePanel {state} {controller} on:close={() => historyOpen = false} /></div>{/if}
+            </div>
+            <div class="header-actions" class:actions-near={headerActionsNear} bind:this={headerActionsElement}><button class="icon-button" title="新对话" aria-label="新建聊天" disabled={busy || importing || !!pending} on:click={() => { historyOpen = false; followTail = true; void run("new", () => controller.newChat()); }}><Icon name="new" /></button><button class="icon-button" title="设置" aria-label="打开设置" on:click={() => { historyOpen = false; modelOpen = false; tab = "settings"; }}><Icon name="settings" size={20} /></button></div>
         {:else}
             <button class="settings-back" on:click={() => tab = "chat"}><Icon name="back" size={17} /><span>设置</span></button>
             <button class="icon-button" title="返回对话" aria-label="关闭设置" on:click={() => tab = "chat"}><Icon name="close" size={17} /></button>
@@ -267,7 +285,8 @@
     {#if notice}<div class="notice" role="status">{notice}</div>{/if}
 
     {#if tab === "chat"}
-        <div class="messages" bind:this={messagesElement} on:scroll={onScroll} role="log" aria-label="聊天内容" aria-busy={busy}>
+        <div class="chat-heading"><span title={chat?.title}>{chat?.title || "新会话"}</span>{#if busy && !currentBusy}<button on:click={() => run("locate-run", () => controller.selectChat(state.runChatId))}>查看执行中的会话</button>{/if}</div>
+        <div class="messages" bind:this={messagesElement} on:scroll={onScroll} role="log" aria-label="聊天内容" aria-busy={currentBusy}>
             <div class="conversation">
                 {#if !messages.length}
                     <section class="welcome"><h2>有什么想法？</h2><p>从一段笔记，或一个问题开始。</p></section>
@@ -292,32 +311,37 @@
                                             {#each message.references as reference (referenceKey(reference))}<ReferencePreview {reference} {controller} messageId={message.id} removable={false} nativeHover={nativeReferenceHover} />{/each}
                                         </div>
                                     {/if}
+                                    {#if message.role === "user" && message.files?.length}<div class="message-files" aria-label="本条消息的文件附件">{#each message.files as file (file.attachmentId)}<button class="file-chip" title={`${file.name} · ${fileSize(file.bytes)}`} on:click={() => run("open-file", () => controller.openFile(file))}><Icon name="note" size={13} /><span>{file.name}</span></button>{/each}</div>{/if}
                                 {/if}
                                 {#if message.text && !message.streaming && !progress}
-                                    <div class="message-actions"><button title="复制" aria-label="复制消息" on:click={() => run("copy", () => controller.copyMessage(message.text), "已复制")}><Icon name="copy" size={15} /></button>{#if message.role === "assistant"}<button title="写入笔记" aria-label="写入笔记" disabled={busy || !!pending} on:click={() => writeToNote(message.text)}><Icon name="write" size={15} /></button>{/if}</div>
+                                    <div class="message-actions"><button title="复制" aria-label="复制消息" on:click={() => run("copy", () => controller.copyMessage(message.text), "已复制")}><Icon name="copy" size={15} /></button>{#if message.role === "assistant"}<button title="写入笔记" aria-label="写入笔记" disabled={busy || importing || !!pending} on:click={() => writeToNote(message.text)}><Icon name="write" size={15} /></button>{/if}</div>
                                 {/if}
                             </article>
                         {/if}
                     {/each}
                 {/if}
-                {#if busy && !hasStreamingMessage && !compactStatusVisible}<div class="thinking-placeholder" role="status"><span class="activity-dot"></span><span>{state?.status || "正在连接…"}</span></div>{/if}
+                {#if currentBusy && !hasStreamingMessage && !compactStatusVisible}<div class="thinking-placeholder" role="status"><span class="activity-dot"></span><span>{state?.status || "正在连接…"}</span></div>{/if}
             </div>
         </div>
 
         <section class="composer" aria-label="发送消息">
+            {#if chat && readOnly}<div class="readonly-notice">{chat?.deletedAt ? "会话在回收站中" : "会话已归档"}<button on:click={() => run("restore", () => chat.deletedAt ? controller.restoreChat(chat.id) : controller.unarchiveChat(chat.id))}>恢复后继续</button></div>{/if}
             <div class="composer-box" class:drop-active={dropActive} role="group" aria-label="消息与笔记引用">
                 {#if references.length}
                     <div class="references" aria-label="待发送附件">
-                        {#each references as reference (referenceKey(reference))}<ReferencePreview {reference} {controller} busy={busy || !!pending} nativeHover={nativeReferenceHover} on:remove={event => run("reference", () => controller.removeReference(event.detail))} />{/each}
+                        {#each references as reference (referenceKey(reference))}<ReferencePreview {reference} {controller} busy={busy || importing || !!pending || readOnly} nativeHover={nativeReferenceHover} on:remove={event => run("reference", () => controller.removeReference(event.detail))} />{/each}
                     </div>
                 {/if}
+                {#if files.length}<div class="references" aria-label="待发送文件">{#each files as file (file.attachmentId)}<div class="file-chip"><button class="file-open" title={`${file.name} · ${fileSize(file.bytes)}`} on:click={() => run("open-file", () => controller.openFile(file))}><Icon name="note" size={13} /><span>{file.name}</span></button><button class="file-remove" title={`移除 ${file.name}`} aria-label={`移除附件 ${file.name}`} disabled={busy || importing || !!pending || readOnly} on:click={() => run("remove-file", () => controller.removeFile(file.attachmentId))}><Icon name="close" size={11} /></button></div>{/each}</div>{/if}
+                {#if currentImporting}<div class="file-import-status" role="status">文件正在导入…</div>{/if}
+                <input class="attachment-input" type="file" multiple bind:this={attachmentInput} on:change={addFiles} aria-label="选择消息附件" />
                 <label class="sr-only" for="dsh-message">消息内容</label>
-                <textarea id="dsh-message" bind:this={inputElement} bind:value={draft} on:input={resizeInput} on:keydown={keydown} on:compositionstart={() => composing = true} on:compositionend={() => composing = false} rows="1" placeholder="发送消息…" disabled={busy} spellcheck="false"></textarea>
+                <textarea id="dsh-message" bind:this={inputElement} bind:value={draft} on:input={updateDraft} on:keydown={keydown} on:compositionstart={() => composing = true} on:compositionend={() => composing = false} rows="1" placeholder={busy && !currentBusy ? "任务执行中，可先编辑下一条消息…" : "发送消息…"} disabled={currentBusy || readOnly} spellcheck="false"></textarea>
                 <div class="composer-controls">
                     <div class="composer-left">
                         <details class="attach-menu" bind:open={attachOpen} bind:this={attachElement}>
                             <summary class="attach-button" title="添加笔记或选区" aria-label="添加上下文"><Icon name="plus" size={18} /></summary>
-                            <div class="attach-popover"><button disabled={busy || !!pending} on:click={() => addReference()}><Icon name="note" size={15} /><span>当前笔记</span></button><button disabled={busy || !!pending} on:click={() => addReference(true)}><Icon name="selection" size={15} /><span>当前选区</span></button></div>
+                            <div class="attach-popover"><button disabled={busy || importing || !!pending || readOnly} on:click={() => { attachOpen = false; attachmentInput.click(); }}><Icon name="note" size={15} /><span>添加文件</span></button><button disabled={busy || importing || !!pending} on:click={() => addReference()}><Icon name="note" size={15} /><span>当前笔记</span></button><button disabled={busy || importing || !!pending} on:click={() => addReference(true)}><Icon name="selection" size={15} /><span>当前选区</span></button></div>
                         </details>
                         <div class="model-menu" bind:this={modelElement}>
                             <button class="model-pill" class:active={modelOpen} title="选择模型" aria-haspopup="listbox" aria-expanded={modelOpen} disabled={busy || (!!pending && pending !== "models")} on:click={toggleModels}><span>{modelName}</span><Icon name="chevron" size={12} /></button>
@@ -342,15 +366,15 @@
                                         <p class="model-empty">暂无可用模型，请先在 Harness 中配置模型或登录账号。</p>
                                     {/if}
                                     {#if currentModel?.reasoning?.length}
-                                        <label class="reasoning-choice"><span>思考强度</span><select aria-label="思考强度" value={state?.settings?.reasoningEffort || ""} disabled={busy || !!pending} on:change={chooseReasoning}><option value="">默认</option>{#each currentModel.reasoning as effort}<option value={effort}>{{ off: "关闭", low: "低", high: "高", max: "最大" }[effort] || effort}</option>{/each}</select></label>
+                                        <label class="reasoning-choice"><span>思考强度</span><select aria-label="思考强度" value={state?.settings?.reasoningEffort || ""} disabled={busy || importing || !!pending} on:change={chooseReasoning}><option value="">默认</option>{#each currentModel.reasoning as effort}<option value={effort}>{{ off: "关闭", low: "低", high: "高", max: "最大" }[effort] || effort}</option>{/each}</select></label>
                                     {/if}
                                     <button class="model-settings" on:click={() => { modelOpen = false; tab = "settings"; }}>连接设置<Icon name="chevron" size={12} /></button>
                                 </div>
                             {/if}
                         </div>
                     </div>
-                    {#if busy}<button class="send-button stop-button" title="停止生成" aria-label="停止生成" disabled={pending === "stop"} on:click={() => run("stop", () => controller.stop())}><Icon name="stop" size={19} /></button>
-                    {:else}<button class="send-button" title="发送（Enter）" aria-label="发送消息" disabled={!draft.trim() || !!pending} on:click={send}><Icon name="send" size={19} /></button>{/if}
+                    {#if currentBusy}<button class="send-button stop-button" title="停止生成" aria-label="停止生成" disabled={pending === "stop"} on:click={() => run("stop", () => controller.stop())}><Icon name="stop" size={19} /></button>
+                    {:else}<button class="send-button" title={importing ? "文件正在导入" : busy ? "其他会话正在执行" : "发送（Enter）"} aria-label="发送消息" disabled={busy || importing || readOnly || (!draft.trim() && !files.length) || !!pending} on:click={send}><Icon name="send" size={19} /></button>{/if}
                 </div>
             </div>
         </section>
@@ -373,7 +397,6 @@
     .header-actions .icon-button { opacity: .75; transition: color .18s, opacity .18s; }
     .header-actions.actions-near .icon-button:not(:disabled), .header-actions:focus-within .icon-button:not(:disabled), .header-actions .icon-button:hover:not(:disabled) { color: var(--dsh-text); opacity: 1; }
     .header-actions .icon-button:disabled { opacity: .3; }
-    .history-menu { min-width: 0; }
     summary { cursor: pointer; user-select: none; list-style: none; }
     summary::-webkit-details-marker { display: none; }
     .conversation-title { display: flex; align-items: center; gap: 7px; min-width: 0; max-width: 100%; height: 30px; padding: 0 5px; font-size: 12px; font-weight: 550; border-radius: 6px; }
@@ -383,16 +406,20 @@
     .status-dot { flex: 0 0 5px; width: 5px; height: 5px; border-radius: 50%; background: var(--dsh-muted); opacity: .4; }
     .status-dot.online { background: var(--b3-card-success-color, #40a483); opacity: .85; }
     .status-dot.working { background: var(--dsh-accent); animation: pulse 1.4s ease-in-out infinite; opacity: 1; }
-    .history-popover { position: absolute; left: 12px; top: 44px; width: calc(100% - 24px); max-width: 360px; padding: 8px; border: 1px solid var(--dsh-border); border-radius: 11px; background: var(--dsh-bg); box-shadow: 0 8px 32px #00000014; }
-    .popover-label { padding: 3px 6px 8px; color: var(--dsh-muted); font-size: 10px; }
-    .history-popover select { display: block; width: 100%; min-width: 0; padding: 0; border: 0; outline: 0; background: var(--dsh-bg); color: var(--dsh-text); font-size: 12px; }
-    .history-popover option { padding: 8px; border-radius: 5px; overflow: hidden; text-overflow: ellipsis; }
-    .history-popover option:checked { color: var(--dsh-accent); background: var(--dsh-surface) linear-gradient(0deg, var(--dsh-surface), var(--dsh-surface)); }
-    .history-footer { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 5px; margin-top: 7px; padding-top: 7px; border-top: 1px solid var(--dsh-border); }
-    .history-footer > span { flex: 1; color: var(--dsh-muted); font-size: 11px; }
-    .history-footer button { gap: 5px; font-size: 10px; padding: 6px; }
-    .delete-chat { color: var(--b3-card-error-color, #bc5a54); }
-    .cancel-delete { color: var(--dsh-muted); }
+    .workspace-menu { min-width: 0; }
+    .workspace-popover { position: absolute; top: 46px; left: 8px; z-index: 8; width: min(360px, calc(100% - 16px)); max-height: calc(100vh - 100px); max-height: min(660px, calc(100dvh - 100px)); overflow-y: auto; border: 1px solid var(--dsh-border); border-radius: 12px; background: var(--dsh-bg); box-shadow: 0 8px 32px #00000018; }
+    .chat-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 0 17px 7px; color: var(--dsh-muted); font-size: 10px; }
+    .chat-heading > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .chat-heading button { flex-shrink: 0; padding: 2px 0; color: var(--dsh-accent); font-size: 10px; }
+    .attachment-input { display: none; }
+    .file-import-status { padding: 0 3px 6px; color: var(--dsh-muted); font-size: 10px; }
+    .file-chip { display: inline-flex; align-items: center; max-width: 100%; min-width: 0; gap: 5px; padding: 3px 6px; border: 1px solid var(--dsh-border); border-radius: 6px; font-size: 10px; color: var(--dsh-muted); }
+    .file-chip > span, .file-open span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .file-open { display: flex; min-width: 0; gap: 5px; padding: 0; font-size: inherit; color: inherit; }
+    .file-remove { padding: 0; flex-shrink: 0; color: inherit; }
+    .message-files { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 5px; margin-top: 7px; max-width: 100%; }
+    .readonly-notice { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 0 8px 8px; font-size: 11px; color: var(--dsh-muted); }
+    .readonly-notice button { color: var(--dsh-accent); padding: 2px; }
     .settings-back { gap: 6px; padding: 5px 3px; font-size: 13px; font-weight: 550; }
     .feedback { display: flex; align-items: flex-start; gap: 7px; margin: 0 16px 6px; padding: 9px 11px; border-radius: 8px; font-size: 11px; overflow-wrap: anywhere; }
     .feedback span { flex: 1; min-width: 0; }

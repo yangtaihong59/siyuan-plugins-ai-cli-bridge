@@ -38,11 +38,14 @@ function deferred<T>() {
 let directory: string;
 let host: Host;
 let controller: ChatController;
+let storage: Map<string, any>;
 beforeEach(async () => {
     runtime.clients = [];
+    storage = new Map();
     directory = await mkdtemp(join(tmpdir(), 'siyuan-reference-controller-'));
     host = {
-        loadData: vi.fn(async (): Promise<any> => undefined), saveData: vi.fn(async () => {}),
+        loadData: vi.fn(async (name: string): Promise<any> => structuredClone(storage.get(name))),
+        saveData: vi.fn(async (name: string, data: unknown) => { storage.set(name, structuredClone(data)); }),
         getCurrentNote: vi.fn(async () => reference(ids[0])),
         getSelection: vi.fn(async () => ({ id: 'selection-snapshot', title: '固定选区', text: '选中时的正文', kind: 'selection' as const })),
         getReference: vi.fn(async (id: string) => reference(id)),
@@ -55,6 +58,7 @@ beforeEach(async () => {
     vi.mocked(host.saveData).mockClear();
 });
 afterEach(async () => { await controller.destroy(); await rm(directory, { recursive: true, force: true }); });
+const savedMessages = () => storage.get(`sessions/${encodeURIComponent(controller.activeChat.id)}.json`).messages;
 
 describe('ChatController dropped references and preview', () => {
     it('keeps document/block order and deduplicates simultaneous native payloads even when reads finish out of order', async () => {
@@ -360,9 +364,7 @@ describe('message attachment snapshots', () => {
         const message = controller.activeChat.messages[0];
         expect(message.references).toEqual([selection]);
         expect(await controller.previewReference(selection.id, message.id)).toEqual(selection);
-        const saved = vi.mocked(host.saveData).mock.calls.at(-1)![1] as any;
-        expect(saved.chats[0].messages[0].references[0].sourceId).toBe(ids[0]);
-        vi.mocked(host.loadData).mockResolvedValueOnce(saved);
+        expect(savedMessages()[0].references[0].sourceId).toBe(ids[0]);
         await controller.initialize();
         expect(controller.activeChat.messages[0].references?.[0].sourceId).toBe(ids[0]);
     });
@@ -373,9 +375,9 @@ describe('message attachment snapshots', () => {
         await controller.connect();
         const client = runtime.clients.at(-1)!;
         client.prompt.mockImplementationOnce(async () => {
-            const saved = vi.mocked(host.saveData).mock.calls.at(-1)![1] as any;
+            const saved = storage.get('state.json');
             expect(saved.chats[0].references).toEqual([]);
-            expect(saved.chats[0].messages[0].references).toEqual([draft]);
+            expect(savedMessages()[0].references).toEqual([draft]);
             return { messageId: 'first' };
         });
         expect(await controller.send('第一轮使用附件')).toBe(true);
@@ -389,8 +391,6 @@ describe('message attachment snapshots', () => {
         expect(client.prompt.mock.calls[0][1][0].text).toContain(`正文快照 ${ids[0]}`);
         expect(client.prompt.mock.calls[1][1][0].text).toBe('第二轮继续讨论');
         expect(controller.activeChat.messages[1]).not.toHaveProperty('references');
-        const saved = structuredClone(vi.mocked(host.saveData).mock.calls.at(-1)![1]) as any;
-        vi.mocked(host.loadData).mockResolvedValueOnce(saved);
         await controller.initialize();
         expect(controller.activeChat.references).toEqual([]);
         expect(await controller.previewReference(ids[0], first.id)).toEqual(reference(ids[0]));
@@ -431,9 +431,12 @@ describe('message attachment snapshots', () => {
 
     it('preserves legacy conversation references as draft attachments without assigning them to old messages', async () => {
         await controller.addDroppedReferences(documents(ids[0]));
-        const saved = structuredClone(vi.mocked(host.saveData).mock.calls.at(-1)![1]) as any;
+        const saved = structuredClone(storage.get('state.json'));
+        saved.version = 1;
+        delete saved.workspaces;
+        delete saved.activeWorkspaceId;
         saved.chats[0].messages = [{ id: 'legacy-user', role: 'user', text: '历史消息', time: 0 }];
-        vi.mocked(host.loadData).mockResolvedValueOnce(saved);
+        storage.set('state.json', saved);
         await controller.initialize();
         expect(controller.activeChat.references).toEqual([reference(ids[0])]);
         expect(controller.activeChat.messages[0]).not.toHaveProperty('references');

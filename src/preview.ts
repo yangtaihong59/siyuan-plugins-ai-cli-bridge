@@ -67,6 +67,10 @@ let app: Chat;
 let sequence = 0;
 const state: State = {
   settings: { ...defaultSettings(), command: 'dsh', home: '~/.dsh', cwd: '~/Documents/Research', provider: 'deepseek-account', model: 'deepseek-flash', displayDetail: initialDetail },
+  workspaces: [
+    { id: 'research', title: '研究项目', path: '~/Documents/Research', home: '~/.dsh', createdAt: Date.now(), updatedAt: Date.now() },
+    { id: 'field-test', title: '外场试验', path: '~/Documents/FieldTest', home: '~/.dsh', createdAt: Date.now(), updatedAt: Date.now() },
+  ], activeWorkspaceId: 'research', runChatId: '', workspaceFiles: [], filesPath: '', filesLoading: false,
   chats: [], activeChatId: '', busy: false, connected: true, status: '', error: '',
   logs: ['界面演示：未启动 Harness，未访问模型或笔记。'],
   models: [], modelsLoading: catalogMode === 'loading', modelsError: '',
@@ -101,14 +105,15 @@ function conversation(scene: Scene, id = 'preview'): Conversation {
       streaming: scene === 'streaming', time: Date.now() },
   ];
   if (scene === 'tools') messages.pop();
-  return { id, title: scene === 'welcome' ? '新对话' : '整理研究问题', sessionId: id, updatedAt: Date.now(),
+  return { id, workspaceId: state.activeWorkspaceId, draft: '', files: [], title: scene === 'welcome' ? '新对话' : '整理研究问题', sessionId: id, updatedAt: Date.now(),
     references: [], messages };
 }
 
 function setScene(scene: Scene) {
   stopTimer();
   const chat = conversation(scene);
-  state.chats = [chat]; state.activeChatId = chat.id;
+  state.chats = [chat, { ...conversation('answer', 'archived-demo'), title: '已完成的基线实验', archivedAt: Date.now() }, { ...conversation('welcome', 'trash-demo'), title: '旧方案', archivedAt: Date.now(), deletedAt: Date.now() }]; state.activeChatId = chat.id;
+  state.runChatId = scene === 'streaming' || scene === 'tools' ? chat.id : '';
   state.busy = scene === 'streaming' || scene === 'tools'; state.connected = true;
   state.error = ''; state.status = scene === 'streaming' ? '演示流式内容' : scene === 'tools' ? '演示工具执行中' : '';
   sceneControl.value = scene;
@@ -127,12 +132,13 @@ function applyAppearance() {
 
 async function play(text?: string) {
   stopTimer();
-  const chat = text ? activeChat() : conversation('welcome');
-  if (!text) { state.chats = [chat]; state.activeChatId = chat.id; }
+  const chat = text !== undefined ? activeChat() : conversation('welcome');
+  if (text === undefined) { state.chats = [chat]; state.activeChatId = chat.id; }
   const id = `demo-${++sequence}`;
   chat.title = '整理研究问题';
   const references = chat.references.map(ref => ({ ...ref }));
-  chat.messages.push({ id: `${id}-u`, role: 'user', text: text || '帮我整理三个可以验证的研究问题。', references, time: Date.now() });
+  chat.messages.push({ id: `${id}-u`, role: 'user', text: text === undefined ? '帮我整理三个可以验证的研究问题。' : text, references, files: (chat.files || []).map(file => ({ ...file })), time: Date.now() });
+  chat.files = []; chat.draft = ''; state.runChatId = chat.id;
   chat.references = [];
   const assistant: Message = { id: `${id}-a`, role: 'assistant', phase: 'progress', text: '', reasoning: '', streaming: true, time: Date.now() };
   let answer: Message | undefined;
@@ -157,22 +163,43 @@ async function play(text?: string) {
     if (cursor >= reasoning.length + response.length) {
       stopTimer();
       if (answer) { answer.streaming = false; answer.phase = 'final'; }
-      state.busy = false; state.status = '';
+      state.busy = false; state.runChatId = ''; state.status = '';
       sceneControl.value = 'answer'; syncURL();
     }
     update();
   }, 75);
 }
 
+const demoFileTree: Record<string, { name: string; path: string; kind: 'file' | 'directory'; bytes: number }[]> = {
+  '': [{ name: 'data', path: 'data', kind: 'directory', bytes: 0 }, { name: '实验设计.md', path: '实验设计.md', kind: 'file', bytes: 2084 }, { name: '技术指标.pdf', path: '技术指标.pdf', kind: 'file', bytes: 248912 }],
+  data: [{ name: 'baseline.csv', path: 'data/baseline.csv', kind: 'file', bytes: 107024 }],
+};
 const controller = {
+  setDraft: async (id: string, draft: string) => { const chat = state.chats.find(item => item.id === id); if (chat) chat.draft = draft; update(); },
+  selectWorkspace: async (id: string) => { state.activeWorkspaceId = id; let chat = state.chats.find(item => (item.workspaceId || '') === id && !item.archivedAt && !item.deletedAt); if (!chat) { chat = conversation('welcome', `preview-${++sequence}`); state.chats.unshift(chat); } state.activeChatId = chat.id; state.filesPath = ''; state.workspaceFiles = []; update(); },
+  addWorkspace: async (path = '~/Documents/NewWorkspace', title = '新工作区') => { const workspace = { id: `workspace-${++sequence}`, title, path, home: '~/.dsh', createdAt: Date.now(), updatedAt: Date.now() }; state.workspaces.push(workspace); await controller.selectWorkspace(workspace.id); },
+  renameWorkspace: async (id: string, title: string) => { const workspace = state.workspaces.find(item => item.id === id); if (workspace) workspace.title = title; update(); },
+  removeWorkspace: async (id: string) => { state.workspaces = state.workspaces.filter(item => item.id !== id); for (const chat of state.chats) if (chat.workspaceId === id) chat.workspaceId = ''; if (state.activeWorkspaceId === id) await controller.selectWorkspace(''); update(); },
+  renameChat: async (id: string, title: string) => { const chat = state.chats.find(item => item.id === id); if (chat) chat.title = title; update(); },
+  pinChat: async (id: string, pinned: boolean) => { const chat = state.chats.find(item => item.id === id); if (chat) chat.pinned = pinned; update(); },
+  archiveChat: async (id: string, stopActivity = false) => { const chat = state.chats.find(item => item.id === id); if (!chat) return; if (state.busy && state.runChatId === id) { if (!stopActivity) throw new Error('会话正在执行，请先停止。'); await controller.stop(); } chat.archivedAt = Date.now(); chat.pinned = false; update(); },
+  unarchiveChat: async (id: string) => { const chat = state.chats.find(item => item.id === id); if (chat) delete chat.archivedAt; update(); },
+  restoreChat: async (id: string) => { const chat = state.chats.find(item => item.id === id); if (chat) { delete chat.deletedAt; delete chat.archivedAt; } update(); },
+  listFiles: async (path = '') => { state.filesPath = path; state.workspaceFiles = demoFileTree[path] || []; update(); },
+  importWorkspaceFiles: async (files: File[], path = '') => { const entries = demoFileTree[path] ||= []; for (const file of files) entries.push({ name: file.name, path: path ? `${path}/${file.name}` : file.name, kind: 'file', bytes: file.size }); await controller.listFiles(path); },
+  addFiles: async (files: File[]) => { const chat = activeChat(); chat.files ||= []; for (const file of files) chat.files.push({ attachmentId: `demo-file-${++sequence}`, name: file.name, bytes: file.size }); update(); },
+  attachWorkspaceFile: async (path: string) => { const file = Object.values(demoFileTree).flat().find(item => item.path === path); if (!file) throw new Error('演示文件不存在'); const chat = activeChat(); chat.files ||= []; chat.files.push({ attachmentId: `demo-file-${++sequence}`, name: file.name, bytes: file.bytes }); update(); },
+  removeFile: async (id: string) => { activeChat().files = (activeChat().files || []).filter(file => file.attachmentId !== id); update(); },
+  openFile: async (file: { name: string }) => { state.logs.push(`演示：打开 ${file.name}，未访问真实文件。`); update(); },
+  openWorkspaceFile: async (path: string) => { state.logs.push(`演示：打开 ${path}，未访问真实文件。`); update(); },
   setDisplayDetail: async (displayDetail: DisplayDetail) => { state.settings = { ...state.settings, displayDetail }; update(); syncURL(); },
   previewReference: async (key: string, messageId?: string) => { await new Promise(resolve => setTimeout(resolve, 200)); if (params.get('reference') === 'error') throw new Error('演示：模拟读取失败。'); const references = messageId ? activeChat().messages.find(message => message.id === messageId)?.references : activeChat().references; const ref = references?.find(item => referenceKey(item) === key); if (!ref) throw new Error('找不到这条引用。'); return { ...ref, text: ref.text || '这是引用的演示预览。未访问真实笔记。' }; },
   addDroppedReferences: async (data: Record<string, string>) => { const targets = parseSiYuanDrag(data, demoWorkspace); if (!targets.length) throw new Error('请拖入思源文档、正文内容块或笔记本。'); for (const target of targets) { const key = referenceKey(target); if (!activeChat().references.some(ref => referenceKey(ref) === key)) activeChat().references.push({ ...(demoReferences[key] || { id: target.id, title: target.kind === 'notebook' ? '演示笔记本' : '演示笔记', kind: target.kind, text: '这是演示范围说明，未读取真实笔记。' }) }); } update(); },
   refreshModels: async () => { state.modelsLoading = true; state.modelsError = ''; update(); await new Promise(resolve => setTimeout(resolve, 250)); state.models = catalogMode === 'empty' ? [] : demoModels; state.modelsLoading = false; update(); },
   selectModel: async (provider: string, id: string, reasoningEffort = '') => { state.settings = { ...state.settings, provider, model: id, reasoningEffort }; update(); },
-  chooseWorkingDirectory: async () => '~/Documents/Research-demo',
+  chooseWorkingDirectory: async (): Promise<string | undefined> => { throw new Error('浏览器预览无法取得本机目录的绝对路径。请在思源桌面端点击“选择文件夹…”打开系统选择器。'); },
   send: async (text: string) => {
-    if (state.busy || !text.trim()) return false;
+    if (state.busy || (!text.trim() && !activeChat().files?.length)) return false;
     if (params.get('send') === 'before-error') throw Object.assign(new Error('演示：发送前连接失败，草稿与附件保留。'), { dispatched: false });
     await play(text);
     if (params.get('send') === 'unknown') {
@@ -184,10 +211,10 @@ const controller = {
     }
     return true;
   },
-  stop: async () => { stopTimer(); for (const message of activeChat().messages) if (message.streaming || message.tools?.some(tool => tool.status === 'running')) { message.streaming = false; message.interrupted = true; } state.busy = false; state.status = ''; update(); },
+  stop: async () => { stopTimer(); const running = state.chats.find(chat => chat.id === state.runChatId) || activeChat(); for (const message of running.messages) if (message.streaming || message.tools?.some(tool => tool.status === 'running')) { message.streaming = false; message.interrupted = true; } state.busy = false; state.runChatId = ''; state.status = ''; update(); },
   newChat: async () => { stopTimer(); const chat = conversation('welcome', `preview-${++sequence}`); state.chats.unshift(chat); state.activeChatId = chat.id; state.busy = false; state.error = ''; sceneControl.value = 'welcome'; syncURL(); update(); },
-  selectChat: async (id: string) => { if (!state.busy && state.chats.some(chat => chat.id === id)) { state.activeChatId = id; update(); } },
-  deleteChat: async (id: string) => { if (state.busy) return; state.chats = state.chats.filter(chat => chat.id !== id); if (!state.chats.length) state.chats = [conversation('welcome', `preview-${++sequence}`)]; state.activeChatId = state.chats[0].id; update(); },
+  selectChat: async (id: string) => { const chat = state.chats.find(chat => chat.id === id); if (chat) { state.activeChatId = id; state.activeWorkspaceId = chat.workspaceId || ''; update(); } },
+  deleteChat: async (id: string) => { if (state.busy) return; const chat = state.chats.find(item => item.id === id); if (chat) { chat.deletedAt = Date.now(); chat.archivedAt ||= Date.now(); } update(); },
   saveSettings: async (settings: State['settings']) => { state.settings = { ...settings }; update(); },
   connect: async () => { state.connected = true; state.logs.push('演示：连接检查完成，未启动真实进程。'); update(); },
   disconnect: async () => { state.connected = false; update(); },
@@ -226,7 +253,7 @@ document.querySelector('#preview-replay')!.addEventListener('click', () => { voi
 document.querySelector('#preview-complete')!.addEventListener('click', () => {
   if (!state.busy) return;
   stopTimer();
-  const chat = activeChat();
+  const chat = state.chats.find(chat => chat.id === state.runChatId) || activeChat();
   for (const message of chat.messages) {
     message.streaming = false;
     for (const tool of message.tools || []) if (tool.status === 'running') { tool.status = 'completed'; tool.text = '演示：工具已返回结果。'; }
@@ -234,7 +261,7 @@ document.querySelector('#preview-complete')!.addEventListener('click', () => {
   const last = chat.messages.at(-1);
   if (last?.role === 'assistant' && last.text && !last.tools?.length) { last.text = response; last.phase = 'final'; }
   else chat.messages.push({ id: `demo-complete-${++sequence}`, role: 'assistant', phase: 'final', text: response, time: Date.now() });
-  state.busy = false; state.status = ''; sceneControl.value = 'answer'; syncURL(); update();
+  state.busy = false; state.runChatId = ''; state.status = ''; sceneControl.value = 'answer'; syncURL(); update();
 });
 function demoDrag() {
   const selector = document.querySelector<HTMLSelectElement>('#preview-drop-zone')!.value;

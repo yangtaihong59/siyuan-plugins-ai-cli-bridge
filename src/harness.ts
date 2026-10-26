@@ -1,5 +1,5 @@
 import type { ChildProcess } from "node:child_process";
-import type { ModelChoice } from "./types";
+import type { FileAttachment, ModelChoice } from "./types";
 import type { Writable } from "node:stream";
 
 export interface HarnessOptions {
@@ -17,12 +17,33 @@ export interface HarnessOptions {
     maxTokens?: number;
     env?: Record<string, string>;
     patches?: string[];
+    /** Only files under this plugin-owned temporary directory may enter native attachments. */
+    stagingDirectory?: string;
+    /** Fail startup unless this launch's v2 workspace/file bridge is ready. */
+    requireNativeBridge?: boolean;
 }
 
 export interface ContentBlock {
     type: string;
     text?: string;
     [key: string]: unknown;
+}
+
+export interface NativeFile extends FileAttachment {}
+
+export interface NativeWorkspace {
+    id: string;
+    path: string;
+    title: string;
+    sessionIds: string[];
+    createdAt: string;
+    updatedAt: string;
+}
+
+export interface NativeWorkspaceList {
+    namespace: "siyuan-ai-cli-bridge";
+    items: NativeWorkspace[];
+    archivedSessionIds: string[];
 }
 
 type NotificationListener = (method: string, params: any) => void;
@@ -41,6 +62,9 @@ export class HarnessClient {
     private child?: ChildProcess;
     private control?: Writable;
     private bridgeCancel = false;
+    private bridgeWorkspaces = false;
+    private bridgeFiles = false;
+    private bridgeWait?: { resolve: () => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout> };
     private pending = new Map<string, Pending>();
     private notifications = new Set<NotificationListener>();
     private logs = new Set<(message: string) => void>();
@@ -65,6 +89,8 @@ export class HarnessClient {
 
     /** Available after the per-launch bridge announces its native control channel. */
     get supportsCancel(): boolean { return this.bridgeCancel && !this.closing && !this.exited; }
+    get supportsWorkspaces(): boolean { return this.bridgeWorkspaces && !this.closing && !this.exited; }
+    get supportsFiles(): boolean { return this.bridgeFiles && !this.closing && !this.exited; }
 
     start(): Promise<void> {
         if (this.closing) return Promise.reject(new Error("Harness 客户端已关闭"));
@@ -82,6 +108,7 @@ export class HarnessClient {
         const args = o.nodePath ? [...(o.nodeArgs ?? []), o.command, ...cliArgs] : cliArgs;
         const env = { ...process.env, ...o.env };
         if (o.home) env.DSH_HOME = o.home;
+        if (o.stagingDirectory) env.SIYUAN_DSH_STAGING_DIRECTORY = o.stagingDirectory;
         // GUI hosts often inherit a short PATH; make a configured Node usable by child tools.
         if (o.nodePath) env.PATH = `${dirname(o.nodePath)}${delimiter}${env.PATH ?? ""}`;
         this.child = spawn(command, args, {
@@ -94,12 +121,12 @@ export class HarnessClient {
         });
         const child = this.child;
         this.control = child.stdio[3] as Writable;
-        this.control.on("error", () => { this.bridgeCancel = false; });
-        this.control.on("close", () => { this.bridgeCancel = false; });
+        this.control.on("error", () => { this.clearBridgeCapabilities(); });
+        this.control.on("close", () => { this.clearBridgeCapabilities(); });
         this.exitTask = new Promise((resolve) => {
             child.once("close", (code, signal) => {
                 this.exited = true;
-                this.bridgeCancel = false;
+                this.clearBridgeCapabilities();
                 if (this.stderrBuffer) this.emitLog(this.stderrBuffer);
                 this.stderrBuffer = "";
                 const detail = this.stderrTail.trim();
@@ -125,10 +152,23 @@ export class HarnessClient {
                 ...(o.reasoningEffort ? { reasoningEffort: o.reasoningEffort } : {}),
                 ...(o.maxTokens ? { maxTokens: o.maxTokens } : {}),
             }, 60_000);
+            if (o.requireNativeBridge) await this.waitForNativeBridge();
         } catch (error) {
             await this.close();
             throw error;
         }
+    }
+
+    private waitForNativeBridge(): Promise<void> {
+        if (this.supportsWorkspaces && this.supportsFiles) return Promise.resolve();
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.bridgeWait = undefined;
+                const detail = this.stderrTail.trim();
+                reject(new Error(`Harness 原生工作区与文件桥接未就绪（10 秒）${detail ? `：${detail}` : "；请检查当前 DSH 版本与临时 patch"}`));
+            }, 10_000);
+            this.bridgeWait = { resolve, reject, timer };
+        });
     }
 
     request(method: string, params: any = {}, timeoutMs = 30_000): Promise<any> {
@@ -150,6 +190,43 @@ export class HarnessClient {
         return this.sendRequest(this.control, "models/list", {}, 30_000);
     }
 
+    private nativeRequest(method: string, params: unknown, capability: "workspaces" | "files"): Promise<any> {
+        if (!(capability === "workspaces" ? this.supportsWorkspaces : this.supportsFiles) || !this.control || this.control.destroyed) {
+            return Promise.reject(new Error(capability === "workspaces" ? "当前 Harness 未提供原生工作区管理能力" : "当前 Harness 未提供原生文件附件能力"));
+        }
+        return this.sendRequest(this.control, method, params, 30_000);
+    }
+
+    listWorkspaces(): Promise<NativeWorkspaceList> { return this.nativeRequest("workspace/list", {}, "workspaces"); }
+    createWorkspace(path: string, title?: string): Promise<NativeWorkspace> { return this.nativeRequest("workspace/create", { path, ...(title ? { title } : {}) }, "workspaces"); }
+    renameWorkspace(workspaceId: string, title: string): Promise<NativeWorkspace> { return this.nativeRequest("workspace/rename", { workspaceId, title }, "workspaces"); }
+    async deleteWorkspace(workspaceId: string): Promise<void> { await this.nativeRequest("workspace/delete", { workspaceId }, "workspaces"); }
+    async archiveSession(sessionId: string, stopActivity = false): Promise<void> { await this.nativeRequest("session/archive", { sessionId, stopActivity }, "workspaces"); }
+    async unarchiveSession(sessionId: string): Promise<void> { await this.nativeRequest("session/unarchive", { sessionId }, "workspaces"); }
+
+    /** Creates/resumes an Agent without submitting user input or starting inference. */
+    async ensureSession(sessionId: string, workspaceId?: string): Promise<void> {
+        const state = await this.nativeRequest("session/exists", { sessionId }, "workspaces");
+        if (state.archived) throw new Error("请先恢复已归档的会话");
+        if (!state.live) {
+            if (state.exists) await this.resume(sessionId);
+            else await this.request("session/working-directory/get", { sessionId });
+        }
+        if (workspaceId) await this.nativeRequest("workspace/attach-session", { sessionId, workspaceId }, "workspaces");
+    }
+
+    attachFile(sessionId: string, path: string, name?: string): Promise<NativeFile> {
+        return this.nativeRequest("session/attach-file", { sessionId, path, ...(name ? { name } : {}) }, "files");
+    }
+
+    async getFile(sessionId: string, file: NativeFile): Promise<string> {
+        return (await this.nativeRequest("session/file-path", { sessionId, file }, "files")).path;
+    }
+
+    async promptWithFiles(sessionId: string, contentBlocks: ContentBlock[], files: NativeFile[]): Promise<{ messageId: string }> {
+        return this.prompt(sessionId, [...contentBlocks, ...files.map(file => ({ type: "file", attachment: file }))]);
+    }
+
     private sendRequest(output: Writable, method: string, params: any, timeoutMs: number): Promise<any> {
         const id = `siyuan_${++this.nextId}`;
         return new Promise((resolve, reject) => {
@@ -168,8 +245,33 @@ export class HarnessClient {
         });
     }
 
-    prompt(sessionId: string, contentBlocks: ContentBlock[]): Promise<{ messageId: string }> {
-        return this.request("session/prompt", { sessionId, contentBlocks });
+    async prompt(sessionId: string, contentBlocks: ContentBlock[]): Promise<{ messageId: string }> {
+        let content: ContentBlock[];
+        try {
+            const files = contentBlocks.filter(block => block.type === "file").map(block => block.attachment);
+            if (files.length) await this.nativeRequest("session/validate-files", { sessionId, files }, "files");
+            // Keep UI-only metadata (digest labels, preview state, source paths)
+            // outside DSH's strict persisted attachment vocabulary.
+            content = contentBlocks.map(block => {
+                if (block.type !== "file") return block;
+                const file = block.attachment as NativeFile;
+                if (file.image) {
+                    const image = file.image;
+                    return { type: "image", attachment: { attachmentId: image.attachmentId, mediaType: image.mediaType,
+                        width: image.width, height: image.height, bytes: image.bytes,
+                        ...(image.name ? { name: image.name } : {}),
+                        ...(image.originalDimensions ? { originalDimensions: { width: image.originalDimensions.width, height: image.originalDimensions.height } } : {}),
+                    } };
+                }
+                return { type: "file", attachment: { attachmentId: file.attachmentId, name: file.name, bytes: file.bytes } };
+            });
+        } catch (error) {
+            // Native preflight may fail after the UI reserves a sent-message
+            // slot. No SDK prompt was written, so that local draft can recover.
+            const failure = error instanceof Error ? error : new Error(String(error));
+            throw Object.assign(failure, { dispatched: false });
+        }
+        return this.request("session/prompt", { sessionId, contentBlocks: content });
     }
 
     resume(sessionId: string): Promise<Record<string, never>> {
@@ -198,6 +300,11 @@ export class HarnessClient {
 
     private async dispose(): Promise<void> {
         this.closing = true;
+        if (this.bridgeWait) {
+            clearTimeout(this.bridgeWait.timer);
+            this.bridgeWait.reject(new Error("Harness 客户端已关闭"));
+            this.bridgeWait = undefined;
+        }
         const child = this.child;
         if (!child) return;
         if (!this.exited) {
@@ -267,7 +374,15 @@ export class HarnessClient {
                     this.emitLog(`Harness 请求了尚未支持的交互：${frame.method}`);
                 } else {
                     if (frame.method === "session.stream.ready") {
-                        this.bridgeCancel = frame.params?.version === 1 && frame.params?.capabilities?.cancel === true;
+                        const version = frame.params?.version;
+                        this.bridgeCancel = (version === 1 || version === 2) && frame.params?.capabilities?.cancel === true;
+                        this.bridgeWorkspaces = version === 2 && frame.params?.namespace === "siyuan-ai-cli-bridge" && frame.params?.capabilities?.workspaces === true;
+                        this.bridgeFiles = version === 2 && frame.params?.namespace === "siyuan-ai-cli-bridge" && frame.params?.capabilities?.files === true;
+                        if (this.supportsWorkspaces && this.supportsFiles && this.bridgeWait) {
+                            clearTimeout(this.bridgeWait.timer);
+                            this.bridgeWait.resolve();
+                            this.bridgeWait = undefined;
+                        }
                     }
                     for (const listener of this.notifications) {
                         try { listener(frame.method, frame.params ?? {}); } catch { /* Contain consumer failures. */ }
@@ -288,6 +403,12 @@ export class HarnessClient {
             this.failPending(new Error("Harness 输出超过单帧 8 MiB 限制"));
             void this.close();
         }
+    }
+
+    private clearBridgeCapabilities(): void {
+        this.bridgeCancel = false;
+        this.bridgeWorkspaces = false;
+        this.bridgeFiles = false;
     }
 
     private readStderr(chunk: string): void {

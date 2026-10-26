@@ -21,7 +21,12 @@ New installations start in Harness. Existing Web configurations retain their mod
 - Document/block references carry bounded snapshots and use native SiYuan hover previews. Valid SiYuan links in replies also preview and navigate.
 - Click document/block attachment labels to open their source. New selections retain their source block; older selections without a source and notebook scopes remain previews.
 - Notebook attachments define a retrieval scope rather than loading every document; connected note tools retrieve content as needed.
-- Saved conversations, safe Markdown and locally scrolling tables.
+- Workspaces correspond to local folders. Use the workspace name in the header to add an existing folder or create a new one, then browse sessions, files, archives and the trash. Choose folder opens the device's native directory picker and fills in the path; cancelling keeps the form unchanged.
+- Import durable workspace files from the Files tab. Use the plus beside a file to attach it to the current message, or use the composer file picker and external file drops for message attachments.
+- File attachments preserve their original bytes below the sent message, independently of later changes to the source. An imported PDF is available for the runtime to read; importing it does not mean its contents have already been parsed.
+- Rename, pin, archive, restore or move sessions to the trash. Trash is recoverable and does not permanently erase native DSH history. Removing a workspace retains its folder and files and leaves its sessions ungrouped.
+- Browse other workspaces and edit their drafts while a task runs. Execution stays in its original workspace. One task runs at a time; navigation never relocates it or queues another prompt automatically.
+- Safe Markdown and locally scrolling tables.
 
 [SiYuan Sisyphus](https://github.com/yangtaihong59/siyuan-plugins-mcp-sisyphus) is the recommended note MCP server. The agent briefly suggests installing and connecting it when note tools are needed but unavailable. The plugin does not change global Harness profiles or auto-enable MCP for new users.
 
@@ -29,9 +34,9 @@ New installations start in Harness. Existing Web configurations retain their mod
 
 Set a complete HTTP/HTTPS URL in settings. The original iframe, waiting/error views, automatic retry, resizing behavior and block-ID text drag support remain. Website framing policy and authentication still apply.
 
-Web configuration retains `ai-agent-bridge-config`. Harness state uses this plugin's separate `harness-state.json`. Data from the standalone trial plugin stays in its original namespace and is not deleted or automatically merged. Leaving Harness closes its owned idle runtime; stop generation before switching panels.
+Web configuration retains `ai-agent-bridge-config`. Harness metadata uses this plugin's separate `harness-state.json`; message history is stored per session and loaded on demand. Migration preserves existing session IDs and execution directories. Data from the standalone trial plugin stays in its original namespace and is not deleted or automatically merged. Leaving Harness closes its owned idle runtime; stop generation before switching panels.
 
-Conversations and references may sync with the workspace. Submitted content goes to the model service configured in Harness, whose profile controls file, shell and network access. MCP tokens are excluded from saved state and patches. Replies never execute HTML. Complete approvals, queued steering, file/PDF uploads and @ search are not implemented.
+Conversations and references may sync with the workspace. Submitted content goes to the model service configured in Harness, whose profile controls file, shell and network access. MCP tokens are excluded from saved state and patches. Replies never execute HTML. Local workspace paths may need rebinding on another device; a missing folder is never silently replaced with the default directory. Complete approvals, queued steering, concurrent execution, permanent session erasure and @ search are not implemented.
 
 ## Development
 
