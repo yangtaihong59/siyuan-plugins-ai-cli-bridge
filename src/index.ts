@@ -7,6 +7,7 @@ import { captureNotebookDrag } from './notebook-drag';
 import { ICON_ID, ICON_SYMBOL } from './brand';
 import { normalizeShellConfig, validateWebUrl, type PanelView } from './shell-config';
 import { mountWebPanel } from './web-panel';
+import { ClientStorage, clientStorageId } from './client-storage';
 import './index.scss';
 
 const STORAGE_NAME = 'ai-agent-bridge-config';
@@ -26,10 +27,12 @@ export default class DeepSeekHarnessPlugin extends Plugin {
   private activeNoteId = '';
   private selection: NoteReference | null = null;
   private unsubscribe: (() => void) | null = null;
+  private clientStorage!: ClientStorage;
 
   async onload() {
     this.disposed = false;
-    const saved = await this.loadData(STORAGE_NAME);
+    this.clientStorage = new ClientStorage(this, clientStorageId(window.localStorage));
+    const saved = await this.clientStorage.loadData(STORAGE_NAME);
     if (this.disposed) return;
     this.config = normalizeShellConfig(saved);
     this.canHarness = ['desktop', 'desktop-window'].includes(getFrontend()) && typeof require === 'function';
@@ -58,8 +61,8 @@ export default class DeepSeekHarnessPlugin extends Plugin {
     if (this.controllerSetup) return this.controllerSetup;
     this.controllerSetup = (async () => {
       const controller = new ChatController({
-        loadData: name => this.loadData(name === 'state.json' ? 'harness-state.json' : name),
-        saveData: (name, value) => this.saveData(name === 'state.json' ? 'harness-state.json' : name, value),
+        loadData: name => this.clientStorage.loadData(name),
+        saveData: (name, value) => this.clientStorage.saveData(name, value),
         getCurrentNote: () => this.getCurrentNote(), getSelection: async () => {
           if (!this.selection) throw new Error('请先在笔记正文中选中一段文字，再点“选区”。');
           return { ...this.selection };
@@ -146,7 +149,7 @@ export default class DeepSeekHarnessPlugin extends Plugin {
       else await this.controller?.disconnect();
       if (this.disposed) return;
       if (this.controller?.state.busy) throw new Error('请先停止当前生成，再切换面板。');
-      await this.saveData(STORAGE_NAME, next);
+      await this.clientStorage.saveData(STORAGE_NAME, next);
       if (this.disposed) return;
       if (this.controller?.state.busy) throw new Error('生成已开始，请停止后重试切换。');
       this.config = next;

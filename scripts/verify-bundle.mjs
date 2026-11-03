@@ -69,12 +69,14 @@ const layout = Object.fromEntries(['leftDock', 'rightDock', 'bottomDock'].map(si
   },
 }]));
 const browserModule = { exports: {} };
+const clientFiles = new Map([['ai-agent-bridge-config', { openCodeUrl: 'https://example.com/agent', dockPosition: 'LeftBottom' }]]);
+let clientId = 'test-client-00000001';
 class WebHost {
   name = 'siyuan-plugins-ai-cli-bridge';
   docks = {};
   eventBus = { on() {}, off() {} };
-  async loadData(name) { calls.loaded.push(name); return { openCodeUrl: 'https://example.com/agent', dockPosition: 'LeftBottom' }; }
-  async saveData(name, data) { calls.saved.push({ name, data }); }
+  async loadData(name) { calls.loaded.push(name); return structuredClone(clientFiles.get(name) ?? ''); }
+  async saveData(name, data) { calls.saved.push({ name, data }); clientFiles.set(name, structuredClone(data)); }
   addIcons() {}
   addDock(dock) {
     calls.docks.push(dock);
@@ -95,13 +97,13 @@ vm.runInNewContext(code, {
     calls.nodeRequires++; throw new Error(`Web bundle attempted Node require: ${id}`);
   },
   console, URL, setTimeout, clearTimeout, setInterval, clearInterval,
-  window: { siyuan: { layout } },
+  window: { siyuan: { layout }, localStorage: { getItem: () => clientId } },
   document,
 }, { filename: 'browser-plugin.js', timeout: 5000 });
 const plugin = new browserModule.exports();
 await plugin.onload();
 assert.equal(calls.nodeRequires, 0);
-assert.deepEqual(calls.loaded, ['ai-agent-bridge-config']);
+assert.deepEqual(calls.loaded, ['clients/test-client-00000001/ai-agent-bridge-config', 'ai-agent-bridge-config']);
 assert.equal(calls.docks.length, 1);
 assert.equal(calls.docks[0].type, 'ai-dock');
 assert.equal(calls.docks[0].config.title, 'SiYuan DeepSeek Harness');
@@ -111,7 +113,7 @@ assert.equal(plugin.config.openCodeUrl, 'https://example.com/agent');
 assert.equal(plugin.controller, null);
 await assert.rejects(() => plugin.setView('harness'), /桌面端/);
 await plugin.setView('web', 'https://example.com/new');
-assert.equal(calls.saved.at(-1).name, 'ai-agent-bridge-config');
+assert.equal(calls.saved.at(-1).name, 'clients/test-client-00000001/ai-agent-bridge-config');
 assert.equal(plugin.config.openCodeUrl, 'https://example.com/new');
 assert.deepEqual(calls.opened.at(-1), { side: 'leftDock', type: dockType, options: [true, false, false, true] });
 
@@ -176,7 +178,7 @@ late.onunload();
 finishSave();
 await switching;
 assert.equal(reopen, 0);
-assert.equal(late.config.openCodeUrl, 'https://example.com/agent');
+assert.equal(late.config.openCodeUrl, 'https://example.com/new');
 
 // Unloading before configuration resolves must not register any new dock.
 const delayed = new browserModule.exports();
@@ -184,6 +186,21 @@ let finishLoad;
 delayed.loadData = () => new Promise(resolve => { finishLoad = resolve; });
 const beforeDocks = calls.docks.length;
 const loading = delayed.onload();
-delayed.onunload(); finishLoad(null); await loading;
+delayed.onunload(); finishLoad({}); await loading;
 assert.equal(calls.docks.length, beforeDocks);
 console.log('CJS_DEFERRED_SAVE_AND_LOAD_UNLOAD_GUARDS_OK');
+
+// Run two clients against the same synchronized host store, then reload A.
+clientId = 'test-client-00000002';
+const secondClient = new browserModule.exports();
+await secondClient.onload();
+await secondClient.setView('web', 'https://second.example/agent');
+clientId = 'test-client-00000001';
+const firstReloaded = new browserModule.exports();
+await firstReloaded.onload();
+assert.equal(firstReloaded.config.openCodeUrl, 'https://example.com/new');
+assert.equal(secondClient.config.openCodeUrl, 'https://second.example/agent');
+assert.equal(clientFiles.get('ai-agent-bridge-config').openCodeUrl, 'https://example.com/agent');
+assert.equal(calls.nodeRequires, 0);
+firstReloaded.onunload(); secondClient.onunload();
+console.log('CJS_TWO_CLIENT_CONFIG_ISOLATION_AND_RELOAD_OK (shared mock host storage)');
